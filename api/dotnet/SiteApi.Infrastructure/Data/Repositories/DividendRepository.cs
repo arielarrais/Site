@@ -60,6 +60,12 @@ public class DividendRepository : IDividendRepository
         await _db.SaveChangesAsync();
     }
 
+    public async Task RemoveRangeAsync(IEnumerable<AssetDividend> dividends)
+    {
+        _db.AssetDividends.RemoveRange(dividends);
+        await _db.SaveChangesAsync();
+    }
+
     public async Task<List<AssetDividend>> GetAllAsync() =>
         await _db.AssetDividends.OrderByDescending(d => d.PaymentDate).ToListAsync();
 }

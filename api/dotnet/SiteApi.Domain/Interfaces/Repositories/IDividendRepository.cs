@@ -12,5 +12,6 @@ public interface IDividendRepository
     Task UpdateAsync(AssetDividend dividend);
     Task AddRangeAsync(IEnumerable<AssetDividend> dividends);
     Task UpdateRangeAsync(IEnumerable<AssetDividend> dividends);
+    Task RemoveRangeAsync(IEnumerable<AssetDividend> dividends);
     Task<List<AssetDividend>> GetAllAsync();
 }

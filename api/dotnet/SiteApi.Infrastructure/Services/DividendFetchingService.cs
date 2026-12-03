@@ -56,6 +56,18 @@ public class DividendFetchingService : IDividendFetchingService
         var skipped = 0;
         var existing = await _dividendRepo.GetByAssetIdAsync(assetId);
 
+        // Remove proventos duplicados ja gravados (mesma data de pagamento e valor
+        // praticamente igual, com datas COM proximas). Acontece quando Fundamentus e
+        // StockAnalysis trazem o mesmo dividendo com COM/valor arredondado diferente
+        // (ex.: GARE11 em 09/11/2026: 0,08 com COM 30/10 e 0,083 com COM 03/11).
+        var duplicates = FindDuplicateDividends(existing);
+        if (duplicates.Count > 0)
+        {
+            await _dividendRepo.RemoveRangeAsync(duplicates);
+            var removedIds = duplicates.Select(d => d.Id).ToHashSet();
+            existing = existing.Where(d => !removedIds.Contains(d.Id)).ToList();
+        }
+
         var toAdd = new List<AssetDividend>();
         var toUpdate = new List<AssetDividend>();
         var createdAt = DateTime.UtcNow.ToString("yyyy-MM-dd");
@@ -103,6 +115,14 @@ public class DividendFetchingService : IDividendFetchingService
         if (toAdd.Count > 0) await _dividendRepo.AddRangeAsync(toAdd);
         if (toUpdate.Count > 0) await _dividendRepo.UpdateRangeAsync(toUpdate);
 
+        // Uma atualizacao de valor pode tornar duas linhas identicas (mesma data de
+        // pagamento/COM e valor). Roda a limpeza tambem depois de gravar para nao deixar
+        // duplicados criados pelo proprio update.
+        var refreshed = await _dividendRepo.GetByAssetIdAsync(assetId);
+        var remainingDuplicates = FindDuplicateDividends(refreshed);
+        if (remainingDuplicates.Count > 0)
+            await _dividendRepo.RemoveRangeAsync(remainingDuplicates);
+
         return new FetchResult(source, inserted, updated, skipped, inserted + updated + skipped);
     }
 
@@ -132,14 +152,21 @@ public class DividendFetchingService : IDividendFetchingService
             }
 
             // Mescla o historico completo das fontes principais. Deduplica pela data COM
-            // ou pela combinacao data de pagamento + valor (fontes divergem na data COM).
+            // ou pela combinacao data de pagamento + valor (fontes divergem na data COM e
+            // arredondam o valor de forma diferente, por isso a tolerancia de 0,01).
             foreach (var div in data)
             {
                 var pay = div.PaymentDate ?? div.ComDate;
-                var duplicate = result.Any(r =>
+                var idx = result.FindIndex(r =>
                     r.ComDate == div.ComDate ||
-                    ((r.PaymentDate ?? r.ComDate) == pay && Math.Abs(r.GrossAmount - div.GrossAmount) < 0.001));
-                if (duplicate) continue;
+                    ((r.PaymentDate ?? r.ComDate) == pay && Math.Abs(r.GrossAmount - div.GrossAmount) < 0.01));
+                if (idx >= 0)
+                {
+                    // Mantem o valor mais preciso (o StockAnalysis costuma trazer mais casas).
+                    if (Decimals(div.GrossAmount) > Decimals(result[idx].GrossAmount))
+                        result[idx] = div;
+                    continue;
+                }
 
                 result.Add(div);
 
@@ -346,6 +373,50 @@ public class DividendFetchingService : IDividendFetchingService
         }
 
         return null;
+    }
+
+    private static int Decimals(double? value)
+    {
+        if (!value.HasValue) return 0;
+        var text = value.Value.ToString("0.############", CultureInfo.InvariantCulture);
+        var dot = text.IndexOf('.');
+        return dot < 0 ? 0 : text.Length - dot - 1;
+    }
+
+    private static bool ComDatesClose(string? a, string? b)
+    {
+        if (!DateTime.TryParse(a, CultureInfo.InvariantCulture, DateTimeStyles.None, out var da) ||
+            !DateTime.TryParse(b, CultureInfo.InvariantCulture, DateTimeStyles.None, out var db))
+            return false;
+        return Math.Abs((da - db).TotalDays) <= 10;
+    }
+
+    private static List<AssetDividend> FindDuplicateDividends(List<AssetDividend> existing)
+    {
+        var removals = new List<AssetDividend>();
+
+        // Ignora pagamentos sem data real (ex.: 1970-01-01): esses proventos sao
+        // distintos entre si pela data COM e nao devem ser fundidos.
+        var groups = existing
+            .Where(d => !string.IsNullOrEmpty(d.PaymentDate) && d.PaymentDate.CompareTo("1990-01-01") >= 0)
+            .GroupBy(d => d.PaymentDate!);
+
+        foreach (var group in groups)
+        {
+            var kept = new List<AssetDividend>();
+            foreach (var d in group.OrderByDescending(d => Decimals(d.GrossAmount)))
+            {
+                var duplicate = kept.FirstOrDefault(k =>
+                    Math.Abs((k.GrossAmount ?? 0) - (d.GrossAmount ?? 0)) < 0.01 &&
+                    ComDatesClose(k.ComDate, d.ComDate));
+                if (duplicate == null)
+                    kept.Add(d);
+                else
+                    removals.Add(d);
+            }
+        }
+
+        return removals;
     }
 
     private static string? ParseBrDate(string? raw)
