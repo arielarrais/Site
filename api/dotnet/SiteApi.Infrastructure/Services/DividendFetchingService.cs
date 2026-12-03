@@ -109,42 +109,40 @@ public class DividendFetchingService : IDividendFetchingService
     private async Task<(List<FetchedDividend> Dividends, string Source)> FetchCombinedAsync(string ticker, bool isFii)
     {
         var result = new List<FetchedDividend>();
-        // Deduplica entre fontes pela data COM, mantendo o provento da fonte de maior prioridade.
-        var seenComDates = new HashSet<string>(StringComparer.Ordinal);
         var newestSource = "";
-
-        var candidates = new List<(string Name, Func<Task<List<FetchedDividend>>> Fetch)>();
-        if (isFii) candidates.Add(("InvistaInfo", () => FetchInvistaInfoAsync(ticker)));
-        candidates.Add(("Fundamentus", () => FetchFundamentusAsync(ticker, isFii)));
-        candidates.Add(("StockAnalysis", () => FetchStockAnalysisAsync(ticker)));
-
         string? newestPay = null;
 
-        foreach (var (name, fetch) in candidates)
+        var primary = new List<(string Name, Func<Task<List<FetchedDividend>>> Fetch)>();
+        if (isFii) primary.Add(("InvistaInfo", () => FetchInvistaInfoAsync(ticker)));
+        primary.Add(("Fundamentus", () => FetchFundamentusAsync(ticker, isFii)));
+
+        async Task MergeAsync(string name, Func<Task<List<FetchedDividend>>> fetch)
         {
             List<FetchedDividend> data;
             try { data = await fetch(); }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Falha ao buscar dividendos de {Ticker} em {Source}", ticker, name);
-                continue;
+                return;
             }
             if (data.Count == 0)
             {
                 _logger.LogWarning("Fonte {Source} retornou 0 proventos para {Ticker}", name, ticker);
-                continue;
+                return;
             }
 
-            // Mescla o historico completo de todas as fontes para nao perder proventos
-            // que nao existem na fonte principal (historicos incompletos/desatualizados).
+            // Mescla o historico completo das fontes principais. Deduplica pela data COM
+            // ou pela combinacao data de pagamento + valor (fontes divergem na data COM).
             foreach (var div in data)
             {
-                if (!seenComDates.Add(div.ComDate))
-                    continue;
+                var pay = div.PaymentDate ?? div.ComDate;
+                var duplicate = result.Any(r =>
+                    r.ComDate == div.ComDate ||
+                    ((r.PaymentDate ?? r.ComDate) == pay && Math.Abs(r.GrossAmount - div.GrossAmount) < 0.001));
+                if (duplicate) continue;
 
                 result.Add(div);
 
-                var pay = div.PaymentDate ?? div.ComDate;
                 if (newestPay == null || string.Compare(pay, newestPay, StringComparison.Ordinal) > 0)
                 {
                     newestPay = pay;
@@ -152,6 +150,19 @@ public class DividendFetchingService : IDividendFetchingService
                 }
             }
         }
+
+        foreach (var (name, fetch) in primary)
+            await MergeAsync(name, fetch);
+
+        // StockAnalysis e consultado quando as fontes principais nao retornaram nada OU
+        // quando o provento mais recente delas esta atrasado (ex.: InvistaInfo e Fundamentus
+        // parados em outubro e o de novembro so existe no StockAnalysis). Sem esse teste,
+        // ativos como APXM11/KOPA11/SNAG11 ficavam sem o mes atual. Para os ativos que ja
+        // estao em dia nao consultamos o StockAnalysis, evitando o excesso de HTTP 429.
+        var staleCutoff = DateTime.UtcNow.AddDays(-30).ToString("yyyy-MM-dd");
+        var isStale = newestPay == null || string.Compare(newestPay, staleCutoff, StringComparison.Ordinal) < 0;
+        if (result.Count == 0 || (isFii && isStale))
+            await MergeAsync("StockAnalysis", () => FetchStockAnalysisAsync(ticker));
 
         return (result, newestSource);
     }

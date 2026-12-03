@@ -128,18 +128,35 @@ public class AdminController : SecureApiController
     public async Task<IActionResult> FetchAllDividends()
     {
         var assets = await _assetRepository.GetAllAsync();
+
+        // Tickers fracionarios (ex.: ABEV3F) nao possuem proventos proprios e so
+        // geravam requisicoes inuteis (404 / 0 proventos), atrasando a sincronizacao.
+        var targets = assets
+            .Where(a => !(a.Ticker.EndsWith("F", StringComparison.OrdinalIgnoreCase)
+                          && !a.Ticker.EndsWith("11", StringComparison.Ordinal)))
+            .ToList();
+
         var scopeFactory = _scopeFactory;
 
-        DividendSyncStatus.Reset(assets.Count);
+        // Evita duas sincronizacoes simultaneas: se ja existe uma rodando, apenas devolve
+        // o status atual (o front continua acompanhando a mesma execucao).
+        if (!DividendSyncStatus.TryStart(targets.Count))
+            return Ok(new { total = DividendSyncStatus.Total, message = "Sincronização já em andamento." });
+
         _ = Task.Run(async () =>
         {
-            using var scope = scopeFactory.CreateScope();
-            var service = scope.ServiceProvider.GetRequiredService<IDividendFetchingService>();
+            // Processa em paralelo com concorrencia limitada. Antes era sequencial e
+            // levava horas, entao os ativos do fim da fila (os FIIs) nunca atualizavam.
+            const int maxParallel = 6;
+            using var semaphore = new SemaphoreSlim(maxParallel);
 
-            foreach (var a in assets)
+            var tasks = targets.Select(async a =>
             {
+                await semaphore.WaitAsync();
                 try
                 {
+                    using var scope = scopeFactory.CreateScope();
+                    var service = scope.ServiceProvider.GetRequiredService<IDividendFetchingService>();
                     var r = await service.FetchAndSyncAssetDividendsAsync(a.Id, a.Ticker);
                     DividendSyncStatus.Processed(a.Ticker, r.Source, r.Inserted, r.Updated, r.Skipped);
                 }
@@ -147,15 +164,17 @@ public class AdminController : SecureApiController
                 {
                     DividendSyncStatus.Processed(a.Ticker, "erro", 0, 0, 0);
                 }
+                finally
+                {
+                    semaphore.Release();
+                }
+            });
 
-                // Espaca as requisicoes para nao estourar o limite de taxa das fontes (HTTP 429).
-                await Task.Delay(TimeSpan.FromMilliseconds(1200));
-            }
-
+            await Task.WhenAll(tasks);
             DividendSyncStatus.Finish();
         });
 
-        return Ok(new { total = assets.Count, message = "Sincronização iniciada em segundo plano." });
+        return Ok(new { total = targets.Count, message = "Sincronização iniciada em segundo plano." });
     }
 
     [HttpGet("fetch-all-dividends-status")]
@@ -316,10 +335,12 @@ public static class DividendSyncStatus
 
     private static readonly object _lock = new();
 
-    public static void Reset(int total)
+    public static bool TryStart(int total)
     {
         lock (_lock)
         {
+            if (Running) return false;
+
             Running = true;
             Finished = false;
             Total = total;
@@ -329,6 +350,7 @@ public static class DividendSyncStatus
             Skipped = 0;
             Errors = 0;
             LastTicker = "";
+            return true;
         }
     }
 
