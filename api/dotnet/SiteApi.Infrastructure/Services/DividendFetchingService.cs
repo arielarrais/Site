@@ -109,7 +109,8 @@ public class DividendFetchingService : IDividendFetchingService
     private async Task<(List<FetchedDividend> Dividends, string Source)> FetchCombinedAsync(string ticker, bool isFii)
     {
         var result = new List<FetchedDividend>();
-        var source = "";
+        // Deduplica entre fontes pela data COM, mantendo o provento da fonte de maior prioridade.
+        var seenComDates = new HashSet<string>(StringComparer.Ordinal);
         var newestSource = "";
 
         var candidates = new List<(string Name, Func<Task<List<FetchedDividend>>> Fetch)>();
@@ -117,8 +118,6 @@ public class DividendFetchingService : IDividendFetchingService
         candidates.Add(("Fundamentus", () => FetchFundamentusAsync(ticker, isFii)));
         candidates.Add(("StockAnalysis", () => FetchStockAnalysisAsync(ticker)));
 
-        var baselineOk = false;
-        string? baseMaxPay = null;
         string? newestPay = null;
 
         foreach (var (name, fetch) in candidates)
@@ -136,34 +135,25 @@ public class DividendFetchingService : IDividendFetchingService
                 continue;
             }
 
-            if (!baselineOk)
-            {
-                result.AddRange(data);
-                baseMaxPay = data.Max(d => d.PaymentDate ?? d.ComDate);
-                newestPay = baseMaxPay;
-                newestSource = name;
-                baselineOk = true;
-                continue;
-            }
-
-            // A fonte principal pode estar desatualizada. Complementa com o historico
-            // mais recente das demais fontes, sem duplicar proventos ja consolidados.
+            // Mescla o historico completo de todas as fontes para nao perder proventos
+            // que nao existem na fonte principal (historicos incompletos/desatualizados).
             foreach (var div in data)
             {
+                if (!seenComDates.Add(div.ComDate))
+                    continue;
+
+                result.Add(div);
+
                 var pay = div.PaymentDate ?? div.ComDate;
-                if (baseMaxPay == null || string.Compare(pay, baseMaxPay, StringComparison.Ordinal) > 0)
+                if (newestPay == null || string.Compare(pay, newestPay, StringComparison.Ordinal) > 0)
                 {
-                    result.Add(div);
-                    if (newestPay == null || string.Compare(pay, newestPay, StringComparison.Ordinal) > 0)
-                    {
-                        newestPay = pay;
-                        newestSource = name;
-                    }
+                    newestPay = pay;
+                    newestSource = name;
                 }
             }
         }
 
-        return (result, newestSource ?? source);
+        return (result, newestSource);
     }
 
     private async Task<List<FetchedDividend>> FetchInvistaInfoAsync(string ticker)
